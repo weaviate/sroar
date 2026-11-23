@@ -514,23 +514,23 @@ func (ra *Bitmap) Compacted() *Bitmap {
 // once with the result's size, and must neither touch ra nor return memory
 // overlapping it. Either leaves both bitmaps undefined.
 func (ra *Bitmap) CompactedToBuf(dst *Bitmap, pool BufPool) *Bitmap {
-	return ra.compactedToBuf("CompactedToBuf", dst, pool, false)
+	return ra.compactedToBuf("CompactedToBuf", dst, pool, false, 1)
 }
 
 // CompactedToBufWithHeadroom is [Bitmap.CompactedToBuf] with the capacity past
 // the requested size spent on key slots as well as container room, so inserts
-// at new keys stop moving every container. Get is still called once with the
-// exact size, and a buffer with no spare capacity opts out. Each slot is budgeted
-// a container as big as the source's own, so dense containers buy few slots,
+// at new keys stop moving every container. initialBufFactor, at least 1, scales
+// the buffer this call takes from pool, not growths. Each slot is budgeted a
+// container as big as the source's own, so dense containers buy few slots,
 // though any usable surplus buys one. The result's size follows the buffer's,
 // and ToBuffer() carries the padding, so serialize a Compacted result instead.
-func (ra *Bitmap) CompactedToBufWithHeadroom(dst *Bitmap, pool BufPool) *Bitmap {
-	return ra.compactedToBuf("CompactedToBufWithHeadroom", dst, pool, true)
+func (ra *Bitmap) CompactedToBufWithHeadroom(dst *Bitmap, pool BufPool, initialBufFactor float64) *Bitmap {
+	return ra.compactedToBuf("CompactedToBufWithHeadroom", dst, pool, true, initialBufFactor)
 }
 
 // compactedToBuf reports panics under name, the exported method called.
 // headroom sizes the keys node from the buffer Get returned.
-func (ra *Bitmap) compactedToBuf(name string, dst *Bitmap, pool BufPool, headroom bool) *Bitmap {
+func (ra *Bitmap) compactedToBuf(name string, dst *Bitmap, pool BufPool, headroom bool, bufFactor float64) *Bitmap {
 	if ra != nil && dst == ra {
 		panic(name + ": dst is the source bitmap")
 	}
@@ -538,7 +538,7 @@ func (ra *Bitmap) compactedToBuf(name string, dst *Bitmap, pool BufPool, headroo
 	sizeKeys := calcSizeKeys(numKeys + 1)
 	sizeTotal := sizeKeys + sizeContainer0 + sizeOtherContainers
 
-	buf, release := getBuf(name, pool, sizeTotal*2)
+	buf, release := getBuf(name, pool, scaledBufSize(name, sizeTotal*2, bufFactor))
 	dst = ensureDst(dst)
 	if headroom {
 		extraKeys := extraKeySlots(len(buf)/2-sizeTotal, numKeys, sizeContainer0, sizeOtherContainers)
@@ -552,34 +552,37 @@ func (ra *Bitmap) compactedToBuf(name string, dst *Bitmap, pool BufPool, headroo
 // on [Bitmap.CompactedToBuf]'s terms, except that ToBuffer() carries the
 // buffer's old bytes past each array's cardinality and in dead space.
 func (ra *Bitmap) ZeroedLayoutToBuf(dst *Bitmap, pool BufPool) *Bitmap {
-	return ra.zeroedLayoutToBuf("ZeroedLayoutToBuf", dst, pool, false)
+	return ra.zeroedLayoutToBuf("ZeroedLayoutToBuf", dst, pool, false, 1)
 }
 
 // ZeroedLayoutToBufWithHeadroom is [Bitmap.ZeroedLayoutToBuf] with the surplus
 // split into key slots and tail room as [Bitmap.CompactedToBufWithHeadroom]
 // splits it, so values at new keys also land without moving a container.
-func (ra *Bitmap) ZeroedLayoutToBufWithHeadroom(dst *Bitmap, pool BufPool) *Bitmap {
-	return ra.zeroedLayoutToBuf("ZeroedLayoutToBufWithHeadroom", dst, pool, true)
+// initialBufFactor scales the buffer this call takes from pool, as in
+// [Bitmap.CompactedToBufWithHeadroom], not growths.
+func (ra *Bitmap) ZeroedLayoutToBufWithHeadroom(dst *Bitmap, pool BufPool, initialBufFactor float64) *Bitmap {
+	return ra.zeroedLayoutToBuf("ZeroedLayoutToBufWithHeadroom", dst, pool, true, initialBufFactor)
 }
 
-func (ra *Bitmap) zeroedLayoutToBuf(name string, dst *Bitmap, pool BufPool, headroom bool) *Bitmap {
+func (ra *Bitmap) zeroedLayoutToBuf(name string, dst *Bitmap, pool BufPool, headroom bool, bufFactor float64) *Bitmap {
 	if ra.LenInBytes() == 0 {
-		return ra.compactedToBuf(name, dst, pool, headroom)
+		return ra.compactedToBuf(name, dst, pool, headroom, bufFactor)
 	}
-	dst, delta := ra.layOutKeysToBuf(name, dst, pool, headroom)
+	dst, delta := ra.layOutKeysToBuf(name, dst, pool, headroom, bufFactor)
 	writeZeroedContainers(ra, dst.data, delta, true)
 	return dst
 }
 
 // CloneToBufWithHeadroom is [Bitmap.CloneToBuf] on
 // [Bitmap.CompactedToBufWithHeadroom]'s terms, with only the key slots the
-// surplus buys. Containers keep their relative offsets, dead space included.
-func (ra *Bitmap) CloneToBufWithHeadroom(dst *Bitmap, pool BufPool) *Bitmap {
+// surplus buys and initialBufFactor scaling the buffer taken from pool.
+// Containers keep their relative offsets, dead space included.
+func (ra *Bitmap) CloneToBufWithHeadroom(dst *Bitmap, pool BufPool, initialBufFactor float64) *Bitmap {
 	const name = "CloneToBufWithHeadroom"
 	if ra.LenInBytes() == 0 {
-		return ra.compactedToBuf(name, dst, pool, true)
+		return ra.compactedToBuf(name, dst, pool, true, initialBufFactor)
 	}
-	dst, _ = ra.layOutKeysToBuf(name, dst, pool, true)
+	dst, _ = ra.layOutKeysToBuf(name, dst, pool, true, initialBufFactor)
 	copy(dst.data[dst.keys.size():], ra.data[ra.keys.size():])
 	return dst
 }
@@ -587,7 +590,7 @@ func (ra *Bitmap) CloneToBufWithHeadroom(dst *Bitmap, pool BufPool) *Bitmap {
 // layOutKeysToBuf takes a buffer from pool for ra's layout behind a keys node
 // with one spare slot. It returns dst with ra's keys written, offsets delta right
 // of ra's, and the containers left to the caller. headroom adds key slots.
-func (ra *Bitmap) layOutKeysToBuf(name string, dst *Bitmap, pool BufPool, headroom bool) (*Bitmap, uint64) {
+func (ra *Bitmap) layOutKeysToBuf(name string, dst *Bitmap, pool BufPool, headroom bool, bufFactor float64) (*Bitmap, uint64) {
 	if dst == ra {
 		panic(name + ": dst is the source bitmap")
 	}
@@ -595,7 +598,7 @@ func (ra *Bitmap) layOutKeysToBuf(name string, dst *Bitmap, pool BufPool, headro
 	sizeKeys := calcSizeKeys(numKeys + 1)
 	sizeTotal := len(ra.data) + sizeKeys - ra.keys.size()
 
-	buf, release := getBuf(name, pool, sizeTotal*2)
+	buf, release := getBuf(name, pool, scaledBufSize(name, sizeTotal*2, bufFactor))
 	dst = ensureDst(dst)
 	if headroom {
 		// Dead space counts towards the other containers, inflating the estimate.
@@ -609,6 +612,15 @@ func (ra *Bitmap) layOutKeysToBuf(name string, dst *Bitmap, pool BufPool, headro
 	*dst = Bitmap{data: data[:sizeTotal], keys: uint16To64SliceUnsafe(data[:sizeKeys]), _ptr: buf}
 	dst.adoptPool(pool, release)
 	return dst, writeShiftedKeys(ra, dst.data, sizeKeys)
+}
+
+// scaledBufSize is sizeBytes times factor, rounded up. name is the exported
+// method reported on a factor below 1 or NaN.
+func scaledBufSize(name string, sizeBytes int, factor float64) int {
+	if !(factor >= 1) {
+		panic(fmt.Sprintf("%s: initialBufFactor must be at least 1, got %v", name, factor))
+	}
+	return int(math.Ceil(float64(sizeBytes) * factor))
 }
 
 // extraKeySlots divides surplus uint16s between key slots and the container

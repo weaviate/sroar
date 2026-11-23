@@ -336,7 +336,7 @@ func toBufCases() []struct {
 		{"CloneToBuf", func(dst *Bitmap, pool BufPool) *Bitmap { return (*Bitmap)(nil).CloneToBuf(dst, pool) }, []uint64{}},
 		{"CompactedToBuf", func(dst *Bitmap, pool BufPool) *Bitmap { return a.CompactedToBuf(dst, pool) }, a.ToArray()},
 		{"CompactedToBufWithHeadroom", func(dst *Bitmap, pool BufPool) *Bitmap {
-			return a.CompactedToBufWithHeadroom(dst, pool)
+			return a.CompactedToBufWithHeadroom(dst, pool, 1)
 		}, a.ToArray()},
 		{"Accumulator.BitmapToBuf", func(dst *Bitmap, pool BufPool) *Bitmap { return acc.BitmapToBuf(dst, pool) }, a.ToArray()},
 		{"FromSortedListToBuf", func(dst *Bitmap, pool BufPool) *Bitmap {

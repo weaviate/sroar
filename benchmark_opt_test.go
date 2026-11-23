@@ -1028,7 +1028,7 @@ func BenchmarkZeroedLayout(b *testing.B) {
 		src := bc.src
 		dirty := &onceBufPool{buf: dirtyBuf(max(src.LenInBytes(), src.ZeroedLayout().LenInBytes()))}
 		roomy := &onceBufPool{buf: dirtyBuf(src.ZeroedLayout().LenInBytes() * 5 / 4)}
-		tail := tailKeys(src, src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset()))
+		tail := tailKeys(src, src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset(), 1))
 
 		b.Run(bc.name, func(b *testing.B) {
 			b.Run("Clone+ZeroOut", func(b *testing.B) {
@@ -1062,7 +1062,7 @@ func BenchmarkZeroedLayout(b *testing.B) {
 			b.Run("ZeroedLayoutToBuf_whole_clear", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					dst, delta := src.layOutKeysToBuf("", nil, dirty.reset(), false)
+					dst, delta := src.layOutKeysToBuf("", nil, dirty.reset(), false, 1)
 					clear(dst.data[dst.keys.size():])
 					writeZeroedContainers(src, dst.data, delta, false)
 					layoutSink = dst
@@ -1071,7 +1071,7 @@ func BenchmarkZeroedLayout(b *testing.B) {
 			b.Run("ZeroedLayoutToBufWithHeadroom", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset())
+					layoutSink = src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset(), 1)
 				}
 			})
 			b.Run("ZeroedLayoutToBuf+OR_tail", func(b *testing.B) {
@@ -1083,7 +1083,7 @@ func BenchmarkZeroedLayout(b *testing.B) {
 			b.Run("ZeroedLayoutToBufWithHeadroom+OR_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset()).Or(tail)
+					layoutSink = src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset(), 1).Or(tail)
 				}
 			})
 		})
@@ -1097,7 +1097,7 @@ func BenchmarkCloneToBufWithHeadroom(b *testing.B) {
 	for _, bc := range layoutBenchSources() {
 		src := bc.src
 		roomy := &onceBufPool{buf: dirtyBuf(src.ZeroedLayout().LenInBytes() * 5 / 4)}
-		tail := tailKeys(src, src.CloneToBufWithHeadroom(nil, roomy.reset()))
+		tail := tailKeys(src, src.CloneToBufWithHeadroom(nil, roomy.reset(), 1))
 
 		b.Run(bc.name, func(b *testing.B) {
 			b.Run("CloneToBuf", func(b *testing.B) {
@@ -1109,7 +1109,7 @@ func BenchmarkCloneToBufWithHeadroom(b *testing.B) {
 			b.Run("CloneToBufWithHeadroom", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.CloneToBufWithHeadroom(nil, roomy.reset())
+					layoutSink = src.CloneToBufWithHeadroom(nil, roomy.reset(), 1)
 				}
 			})
 			b.Run("CloneToBuf+OR_tail", func(b *testing.B) {
@@ -1121,7 +1121,7 @@ func BenchmarkCloneToBufWithHeadroom(b *testing.B) {
 			b.Run("CloneToBufWithHeadroom+OR_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.CloneToBufWithHeadroom(nil, roomy.reset()).Or(tail)
+					layoutSink = src.CloneToBufWithHeadroom(nil, roomy.reset(), 1).Or(tail)
 				}
 			})
 		})

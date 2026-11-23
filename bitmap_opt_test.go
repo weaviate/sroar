@@ -2,6 +2,7 @@ package sroar
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
@@ -1323,8 +1324,132 @@ type layoutToBufVariant struct {
 // layoutToBufVariants covers each pool-based zeroed-layout and clone build.
 var layoutToBufVariants = []layoutToBufVariant{
 	{"ZeroedLayoutToBuf", false, true, (*Bitmap).ZeroedLayoutToBuf},
-	{"ZeroedLayoutToBufWithHeadroom", true, true, (*Bitmap).ZeroedLayoutToBufWithHeadroom},
-	{"CloneToBufWithHeadroom", true, false, (*Bitmap).CloneToBufWithHeadroom},
+	{"ZeroedLayoutToBufWithHeadroom", true, true, unpadded((*Bitmap).ZeroedLayoutToBufWithHeadroom)},
+	{"CloneToBufWithHeadroom", true, false, unpadded((*Bitmap).CloneToBufWithHeadroom)},
+}
+
+type headroomBuild struct {
+	name  string
+	build func(src, dst *Bitmap, pool BufPool, initialBufFactor float64) *Bitmap
+	// exact asks Get for the build's size at initialBufFactor 1.
+	exact func(src, dst *Bitmap, pool BufPool) *Bitmap
+}
+
+// headroomBuilds covers each build taking initialBufFactor. A clone with
+// headroom lays out its keys as ZeroedLayoutToBuf does, so asks the same size.
+var headroomBuilds = []headroomBuild{
+	{"CompactedToBufWithHeadroom", (*Bitmap).CompactedToBufWithHeadroom, (*Bitmap).CompactedToBuf},
+	{"ZeroedLayoutToBufWithHeadroom", (*Bitmap).ZeroedLayoutToBufWithHeadroom, (*Bitmap).ZeroedLayoutToBuf},
+	{"CloneToBufWithHeadroom", (*Bitmap).CloneToBufWithHeadroom, (*Bitmap).ZeroedLayoutToBuf},
+}
+
+func unpadded(build func(src, dst *Bitmap, pool BufPool, initialBufFactor float64) *Bitmap) func(src, dst *Bitmap, pool BufPool) *Bitmap {
+	return func(src, dst *Bitmap, pool BufPool) *Bitmap { return build(src, dst, pool, 1) }
+}
+
+// recordingPool records each size asked and hands back firstExtra bytes past
+// the first.
+type recordingPool struct {
+	asked      []int
+	firstExtra int
+}
+
+func (p *recordingPool) Get(minBytes int) ([]byte, func()) {
+	extra := 0
+	if len(p.asked) == 0 {
+		extra = p.firstExtra
+	}
+	p.asked = append(p.asked, minBytes)
+	return make([]byte, minBytes+extra), nil
+}
+
+// exactAsk is the size h asks Get for at initialBufFactor 1.
+func exactAsk(h headroomBuild, src *Bitmap) int {
+	pool := &recordingPool{}
+	h.exact(src, nil, pool)
+	return pool.asked[0]
+}
+
+// keysNodeSize reads the keys node's size from bm's serialized bytes, which
+// ToBuffer withholds for a zeroed layout.
+func keysNodeSize(bm *Bitmap) uint64 {
+	return binary.LittleEndian.Uint64(uint16ToByteSliceUnsafe(bm.data))
+}
+
+func TestWithHeadroomInitialBufFactor(t *testing.T) {
+	multiKey := bitmapOf(sortedSeq(20, 1<<16)...)
+	for _, src := range []struct {
+		name string
+		bm   *Bitmap
+	}{{"multi key", multiKey}, {"empty", NewBitmap()}, {"nil", nil}} {
+		for _, h := range headroomBuilds {
+			n := exactAsk(h, src.bm)
+			unpadded := h.build(src.bm, nil, &recordingPool{}, 1)
+			for _, factor := range []float64{1, 1.3} {
+				t.Run(fmt.Sprintf("%s/%s/%v", src.name, h.name, factor), func(t *testing.T) {
+					want := math.Ceil(float64(n) * factor)
+					if factor > 1 {
+						require.NotEqual(t, want, float64(n)*factor, "n*factor must be fractional to catch truncation")
+					}
+					pool := &recordingPool{}
+
+					got := h.build(src.bm, nil, pool, factor)
+
+					require.Equal(t, []int{int(want)}, pool.asked)
+					require.Equal(t, unpadded.ToArray(), got.ToArray())
+					if factor > 1 && src.bm == multiKey {
+						require.Greater(t, keysNodeSize(got), keysNodeSize(unpadded), "the padding bought no key slots")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A bitmap built at factor 1 from a pool with the same surplus has the same
+// buffer, so its growth asks what an unpadded growth asks.
+func TestWithHeadroomGrowsUnpadded(t *testing.T) {
+	src := bitmapOf(sortedSeq(20, 1<<16)...)
+	for _, h := range headroomBuilds {
+		t.Run(h.name, func(t *testing.T) {
+			padded := &recordingPool{}
+			got := h.build(src, nil, padded, 1.5)
+			reference := &recordingPool{firstExtra: padded.asked[0] - exactAsk(h, src)}
+			want := h.build(src, nil, reference, 1)
+			require.Equal(t, want.CapInBytes(), got.CapInBytes())
+			require.Equal(t, want.keys.maxKeys(), got.keys.maxKeys())
+
+			for k := uint64(100); len(padded.asked) < 2 && k < 1100; k++ {
+				got.Set(k << 16)
+				want.Set(k << 16)
+			}
+
+			require.Len(t, padded.asked, 2, "the build never grew")
+			require.Equal(t, padded.asked[1:], reference.asked[1:])
+		})
+	}
+}
+
+func TestWithHeadroomInitialBufFactorPanics(t *testing.T) {
+	for _, src := range []*Bitmap{fillKeys(3, 100), nil} {
+		for _, h := range headroomBuilds {
+			for _, factor := range []float64{0.99, math.NaN()} {
+				want := fmt.Sprintf("%s: initialBufFactor must be at least 1, got %v", h.name, factor)
+				t.Run(fmt.Sprintf("%s/nil source %t", want, src == nil), func(t *testing.T) {
+					require.PanicsWithValue(t, want, func() { h.build(src, nil, heapPool, factor) })
+				})
+			}
+
+			// A pool returning the unpadded size fails the padded request.
+			n := exactAsk(h, src)
+			padded := int(math.Ceil(float64(n) * 1.5))
+			want := fmt.Sprintf("%s: buf too small: need %d bytes, got %d", h.name, padded, n)
+			t.Run(fmt.Sprintf("%s/nil source %t", want, src == nil), func(t *testing.T) {
+				unpaddedPool := getPool(func(int) []byte { return make([]byte, n) })
+				require.PanicsWithValue(t, want, func() { h.build(src, nil, unpaddedPool, 1.5) })
+			})
+		}
+	}
 }
 
 // dirtyBuf returns a buffer of size bytes holding old data.
@@ -5168,7 +5293,7 @@ func TestCompactedToBufContract(t *testing.T) {
 				bm.CompactedToBuf(bm, heapPool)
 			}},
 			{name: "headroom dst is the source", want: "CompactedToBufWithHeadroom: dst is the source bitmap", call: func() {
-				bm.CompactedToBufWithHeadroom(bm, heapPool)
+				bm.CompactedToBufWithHeadroom(bm, heapPool, 1)
 			}},
 			{name: "masked dst is the source", want: "MaskedToBuf: dst is the source bitmap", call: func() {
 				bm.MaskedToBuf(bm, math.MaxUint64, heapPool)
@@ -5262,7 +5387,7 @@ func TestCompactedPanicsOnUnknownContainerType(t *testing.T) {
 		bm.CompactedToBuf(nil, getPool(func(sizeBytes int) []byte { return make([]byte, sizeBytes) }))
 	})
 	require.PanicsWithValue(t, "CompactedToBufWithHeadroom: unknown container type 7", func() {
-		bm.CompactedToBufWithHeadroom(nil, getPool(func(sizeBytes int) []byte { return make([]byte, sizeBytes) }))
+		bm.CompactedToBufWithHeadroom(nil, getPool(func(sizeBytes int) []byte { return make([]byte, sizeBytes) }), 1)
 	})
 }
 
@@ -5343,7 +5468,7 @@ func TestCompactedToBufWithHeadroomExactBuffer(t *testing.T) {
 			bm := tc.build()
 			want := bm.CompactedToBuf(nil, getPool(exactCompactedBuf))
 
-			got := bm.CompactedToBufWithHeadroom(nil, getPool(exactCompactedBuf))
+			got := bm.CompactedToBufWithHeadroom(nil, getPool(exactCompactedBuf), 1)
 
 			require.Equal(t, want.ToBuffer(), got.ToBuffer())
 			require.Equal(t, bm.Compacted().ToBuffer(), got.ToBuffer())
@@ -5378,7 +5503,7 @@ func TestCompactedToBufWithHeadroomSpendsTheSurplus(t *testing.T) {
 			bm := tc.build()
 			exact := bm.CompactedToBuf(nil, getPool(exactCompactedBuf))
 
-			got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)))
+			got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)), 1)
 
 			extraKeys := got.keys.maxKeys() - exact.keys.maxKeys()
 			require.Positive(t, extraKeys)
@@ -5396,7 +5521,7 @@ func TestCompactedToBufWithHeadroomSpendsTheSurplus(t *testing.T) {
 
 	t.Run("min-sized array containers spend the most on slots", func(t *testing.T) {
 		bm := bitmapOf(sortedSeq(20, 1<<16)...)
-		got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)))
+		got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)), 1)
 		require.Equal(t, minContainerSize, avgOtherContainerSize(got))
 		require.Equal(t, extraBytes/2/(keySlotU16+minContainerSize),
 			got.keys.maxKeys()-bm.CompactedToBuf(nil, getPool(exactCompactedBuf)).keys.maxKeys())
@@ -5407,17 +5532,17 @@ func TestCompactedToBufWithHeadroomSpendsTheSurplus(t *testing.T) {
 		bm := bitmapOf(sortedSeq(20, 1<<16)...)
 		exact := bm.CompactedToBuf(nil, getPool(exactCompactedBuf)).keys.maxKeys()
 
-		require.Equal(t, exact, bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(slotWithContainer-2))).keys.maxKeys())
-		require.Equal(t, exact+1, bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(slotWithContainer))).keys.maxKeys())
+		require.Equal(t, exact, bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(slotWithContainer-2)), 1).keys.maxKeys())
+		require.Equal(t, exact+1, bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(slotWithContainer)), 1).keys.maxKeys())
 	})
 
 	t.Run("a length limited buffer is split by its capacity", func(t *testing.T) {
 		bm := bitmapOf(sortedSeq(20, 1<<16)...)
-		want := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)))
+		want := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)), 1)
 
 		got := bm.CompactedToBufWithHeadroom(nil, getPool(func(sizeBytes int) []byte {
 			return make([]byte, 0, sizeBytes+extraBytes)
-		}))
+		}), 1)
 
 		require.Equal(t, want.keys.maxKeys(), got.keys.maxKeys())
 		require.Equal(t, want.ToBuffer(), got.ToBuffer())
@@ -5428,7 +5553,7 @@ func TestCompactedToBufWithHeadroomSpendsTheSurplus(t *testing.T) {
 		exact := bm.CompactedToBuf(nil, getPool(exactCompactedBuf))
 		for _, spare := range []int{1, 2, 143, 145, 1 << 22} {
 			t.Run(fmt.Sprint(spare), func(t *testing.T) {
-				got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(spare)))
+				got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(spare)), 1)
 				require.Equal(t, exact.keys.maxKeys()+spare/2/(keySlotU16+minContainerSize),
 					got.keys.maxKeys())
 				require.Equal(t, bm.ToArray(), got.ToArray())
@@ -5447,7 +5572,7 @@ func TestCompactedToBufWithHeadroomSpendsTheSurplus(t *testing.T) {
 			{2 * (keySlotU16 + maxContainerSize), 1},
 		} {
 			t.Run(fmt.Sprint(tc.spare), func(t *testing.T) {
-				got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(tc.spare)))
+				got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(tc.spare)), 1)
 				require.Equal(t, exact+tc.want, got.keys.maxKeys())
 				if tc.want > 0 {
 					require.True(t, got.Set(1<<40))
@@ -5460,7 +5585,7 @@ func TestCompactedToBufWithHeadroomSpendsTheSurplus(t *testing.T) {
 	t.Run("full bitmap containers spend the least", func(t *testing.T) {
 		// Prefill is inclusive, so one past the last key would hold a value.
 		bm := Prefill(1<<18 - 1)
-		got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)))
+		got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)), 1)
 		require.Equal(t, maxContainerSize, avgOtherContainerSize(got))
 		require.Equal(t, extraBytes/2/(keySlotU16+maxContainerSize),
 			got.keys.maxKeys()-bm.CompactedToBuf(nil, getPool(exactCompactedBuf)).keys.maxKeys())
@@ -5483,7 +5608,7 @@ func TestCompactedToBufWithHeadroomAbsorbsNewKeys(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bm := tc.build()
-			got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(tc.spare)))
+			got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(tc.spare)), 1)
 
 			budget := got.keys.maxKeys() - got.keys.numKeys() - 1
 			require.Positive(t, budget, "an exact-size result has no budget at all")
@@ -5514,7 +5639,7 @@ func TestCompactedToBufWithHeadroomDirtyBuffer(t *testing.T) {
 			buf[i] = 0xff
 		}
 		return buf
-	}))
+	}), 1)
 
 	require.Equal(t, want, got.ToArray())
 	for i := 0; i < got.keys.numKeys(); i++ {
@@ -5545,7 +5670,7 @@ func TestCompactedToBufWithHeadroomSingleKey(t *testing.T) {
 			bm := tc.build()
 			exact := bm.CompactedToBuf(nil, getPool(exactCompactedBuf))
 
-			got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)))
+			got := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)), 1)
 
 			// Key 0's own container is the only estimate available here.
 			require.Equal(t, 1, got.keys.numKeys())
@@ -5564,10 +5689,10 @@ func TestCompactedToBufWithHeadroomPooledStruct(t *testing.T) {
 	for _, tc := range compactionCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			bm := tc.build()
-			want := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)))
+			want := bm.CompactedToBufWithHeadroom(nil, getPool(surplusCompactedBuf(extraBytes)), 1)
 
 			reused := bitmapOf(99, 100_000)
-			got := bm.CompactedToBufWithHeadroom(reused, getPool(surplusCompactedBuf(extraBytes)))
+			got := bm.CompactedToBufWithHeadroom(reused, getPool(surplusCompactedBuf(extraBytes)), 1)
 
 			require.Same(t, reused, got)
 			require.Equal(t, want.keys.maxKeys(), got.keys.maxKeys())
@@ -5582,7 +5707,7 @@ func TestCompactedToBufWithHeadroomPooledStruct(t *testing.T) {
 		buf := make([]byte, 1<<16)
 		pool := getPool(func(int) []byte { return buf })
 
-		allocs := testing.AllocsPerRun(10, func() { bm.CompactedToBufWithHeadroom(pooled, pool) })
+		allocs := testing.AllocsPerRun(10, func() { bm.CompactedToBufWithHeadroom(pooled, pool, 1) })
 
 		require.Zero(t, allocs)
 		require.Greater(t, pooled.keys.maxKeys(), bm.Compacted().keys.maxKeys(),
