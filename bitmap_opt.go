@@ -524,6 +524,27 @@ func (ra *Bitmap) requireNotDst(name string, dst *Bitmap) {
 	}
 }
 
+// ZeroedLayoutTo is [Bitmap.ZeroedLayout] building per opts, on
+// [Bitmap.CompactedTo]'s terms, except that ToBuffer() also carries the buffer's
+// old bytes past each array's cardinality and in dead space.
+func (ra *Bitmap) ZeroedLayoutTo(dst *Bitmap, opts BuildOpts) *Bitmap {
+	const name = "ZeroedLayoutTo"
+	ra.requireNotDst(name, dst)
+	if ra.LenInBytes() == 0 {
+		return ra.compactedTo(name, dst, opts)
+	}
+	numKeys, sizeContainer0, sizeOtherContainers := ra.layoutSizes()
+	sizeKeys := calcSizeKeys(numKeys + 1)
+	sizeTotal := len(ra.data) + sizeKeys - ra.keys.size()
+
+	buf, release := opts.getBuf(name, sizeTotal*2)
+	spareKeys := opts.spareKeySlots(buf, sizeTotal, numKeys, sizeContainer0, sizeOtherContainers)
+	dst = ensureDst(dst)
+	delta := ra.layOutKeysInBuf(dst, buf, calcSizeKeys(numKeys+1+spareKeys))
+	writeZeroedContainers(ra, dst.data, delta, true)
+	return dst.adoptPool(opts.Pool, release)
+}
+
 // layOutKeysInBuf lays out ra over buf behind a keys node of sizeKeys. It writes
 // ra's keys, offsets delta right of ra's, and leaves the containers to the caller.
 func (ra *Bitmap) layOutKeysInBuf(dst *Bitmap, buf []byte, sizeKeys int) (delta uint64) {
