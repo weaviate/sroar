@@ -544,12 +544,12 @@ func BenchmarkFromSortedList(b *testing.B) {
 				FromSortedList(bc.vals)
 			}
 		})
-		b.Run(bc.name+"/ToBuf", func(b *testing.B) {
+		b.Run(bc.name+"/To", func(b *testing.B) {
 			pool := newPool()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				FromSortedListToBuf(nil, bc.vals, pool)
+				FromSortedListTo(nil, bc.vals, tailOnly(pool))
 			}
 		})
 
@@ -562,12 +562,12 @@ func BenchmarkFromSortedList(b *testing.B) {
 				FromSortedList32(vals32)
 			}
 		})
-		b.Run(bc.name+"/32/ToBuf", func(b *testing.B) {
+		b.Run(bc.name+"/32/To", func(b *testing.B) {
 			pool := newPool()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				FromSortedList32ToBuf(nil, vals32, pool)
+				FromSortedList32To(nil, vals32, tailOnly(pool))
 			}
 		})
 	}
@@ -1028,7 +1028,7 @@ func BenchmarkZeroedLayout(b *testing.B) {
 		src := bc.src
 		dirty := &onceBufPool{buf: dirtyBuf(max(src.LenInBytes(), src.ZeroedLayout().LenInBytes()))}
 		roomy := &onceBufPool{buf: dirtyBuf(src.ZeroedLayout().LenInBytes() * 5 / 4)}
-		tail := tailKeys(src, src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset(), 1))
+		tail := tailKeys(src, src.ZeroedLayoutTo(nil, BuildOpts{Pool: roomy.reset()}))
 
 		b.Run(bc.name, func(b *testing.B) {
 			b.Run("Clone+ZeroOut", func(b *testing.B) {
@@ -1045,83 +1045,85 @@ func BenchmarkZeroedLayout(b *testing.B) {
 					layoutSink = src.ZeroedLayout()
 				}
 			})
-			b.Run("CloneToBuf+ZeroOut", func(b *testing.B) {
+			b.Run("CloneTo_tail+ZeroOut", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					bm := src.CloneToBuf(nil, dirty.reset())
+					bm := src.CloneTo(nil, tailOnly(dirty.reset()))
 					bm.ZeroOut()
 					layoutSink = bm
 				}
 			})
-			b.Run("ZeroedLayoutToBuf", func(b *testing.B) {
+			b.Run("ZeroedLayoutTo_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.ZeroedLayoutToBuf(nil, dirty.reset())
+					layoutSink = src.ZeroedLayoutTo(nil, tailOnly(dirty.reset()))
 				}
 			})
-			b.Run("ZeroedLayoutToBuf_whole_clear", func(b *testing.B) {
+			b.Run("ZeroedLayoutTo_tail_whole_clear", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					dst, delta := src.layOutKeysToBuf("", nil, dirty.reset(), false, 1)
+					buf, _ := dirty.reset().Get(0)
+					dst := &Bitmap{}
+					delta := src.layOutKeysInBuf(dst, buf, calcSizeKeys(src.keys.numKeys()+1))
 					clear(dst.data[dst.keys.size():])
 					writeZeroedContainers(src, dst.data, delta, false)
 					layoutSink = dst
 				}
 			})
-			b.Run("ZeroedLayoutToBufWithHeadroom", func(b *testing.B) {
+			b.Run("ZeroedLayoutTo_split", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset(), 1)
+					layoutSink = src.ZeroedLayoutTo(nil, BuildOpts{Pool: roomy.reset()})
 				}
 			})
-			b.Run("ZeroedLayoutToBuf+OR_tail", func(b *testing.B) {
+			b.Run("ZeroedLayoutTo_tail+OR_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.ZeroedLayoutToBuf(nil, roomy.reset()).Or(tail)
+					layoutSink = src.ZeroedLayoutTo(nil, tailOnly(roomy.reset())).Or(tail)
 				}
 			})
-			b.Run("ZeroedLayoutToBufWithHeadroom+OR_tail", func(b *testing.B) {
+			b.Run("ZeroedLayoutTo_split+OR_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.ZeroedLayoutToBufWithHeadroom(nil, roomy.reset(), 1).Or(tail)
+					layoutSink = src.ZeroedLayoutTo(nil, BuildOpts{Pool: roomy.reset()}).Or(tail)
 				}
 			})
 		})
 	}
 }
 
-// BenchmarkCloneToBufWithHeadroom compares CloneToBuf against
-// CloneToBufWithHeadroom, each alone and followed by an OR of new keys past
-// the source's last, which moves every container of the plain clone.
-func BenchmarkCloneToBufWithHeadroom(b *testing.B) {
+// BenchmarkCloneTo compares CloneTo with and without SpareTailOnly, each alone
+// and followed by an OR of new keys past the source's last, which moves every
+// container of the plain clone.
+func BenchmarkCloneTo(b *testing.B) {
 	for _, bc := range layoutBenchSources() {
 		src := bc.src
-		roomy := &onceBufPool{buf: dirtyBuf(src.ZeroedLayout().LenInBytes() * 5 / 4)}
-		tail := tailKeys(src, src.CloneToBufWithHeadroom(nil, roomy.reset(), 1))
+		roomy := &onceBufPool{buf: dirtyBuf(src.LenInBytes() * 5 / 4)}
+		tail := tailKeys(src, src.CloneTo(nil, BuildOpts{Pool: roomy.reset()}))
 
 		b.Run(bc.name, func(b *testing.B) {
-			b.Run("CloneToBuf", func(b *testing.B) {
+			b.Run("CloneTo_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.CloneToBuf(nil, roomy.reset())
+					layoutSink = src.CloneTo(nil, tailOnly(roomy.reset()))
 				}
 			})
-			b.Run("CloneToBufWithHeadroom", func(b *testing.B) {
+			b.Run("CloneTo_split", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.CloneToBufWithHeadroom(nil, roomy.reset(), 1)
+					layoutSink = src.CloneTo(nil, BuildOpts{Pool: roomy.reset()})
 				}
 			})
-			b.Run("CloneToBuf+OR_tail", func(b *testing.B) {
+			b.Run("CloneTo_tail+OR_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.CloneToBuf(nil, roomy.reset()).Or(tail)
+					layoutSink = src.CloneTo(nil, tailOnly(roomy.reset())).Or(tail)
 				}
 			})
-			b.Run("CloneToBufWithHeadroom+OR_tail", func(b *testing.B) {
+			b.Run("CloneTo_split+OR_tail", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					layoutSink = src.CloneToBufWithHeadroom(nil, roomy.reset(), 1).Or(tail)
+					layoutSink = src.CloneTo(nil, BuildOpts{Pool: roomy.reset()}).Or(tail)
 				}
 			})
 		})
@@ -1148,13 +1150,13 @@ func layoutBenchSources() []struct {
 	}
 }
 
-// tailKeys returns one value at each key past src's last that withHeadroom's
+// tailKeys returns one value at each key past src's last that split's
 // spare key slots hold, leaving the one spare slot every bitmap keeps.
-func tailKeys(src, withHeadroom *Bitmap) *Bitmap {
+func tailKeys(src, split *Bitmap) *Bitmap {
 	tail := NewBitmap()
 	numKeys := src.keys.numKeys()
 	lastKey := src.keys.key(numKeys - 1)
-	for k := 1; k < withHeadroom.keys.maxKeys()-numKeys; k++ {
+	for k := 1; k < split.keys.maxKeys()-numKeys; k++ {
 		tail.Set(lastKey + uint64(k)<<16)
 	}
 	return tail
