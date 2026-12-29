@@ -836,7 +836,7 @@ func TestOrAppendsNewContainers(t *testing.T) {
 					newA := func() *Bitmap {
 						buf := make([]byte, len(src)+spare)
 						copy(buf, src)
-						return FromBufferUnlimited(buf[:len(src)])
+						return FromBufferOwned(nil, buf[:len(src)], nil, nil)
 					}
 					b := fromKeys(bVal, tc.bKeys)
 					for _, k := range tc.emptyBKeys {
@@ -902,7 +902,7 @@ func TestOrAppendsNewContainers(t *testing.T) {
 			var a Bitmap
 			allocs := testing.AllocsPerRun(10, func() {
 				copy(pool, src)
-				InitFromBufferUnlimited(&a, pool[:len(src)])
+				FromBufferOwned(&a, pool[:len(src)], nil, nil)
 				a.Or(b)
 			})
 			require.Zero(t, allocs)
