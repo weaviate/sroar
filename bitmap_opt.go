@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"runtime/debug"
 	"slices"
 	"sync"
 )
@@ -1145,8 +1146,11 @@ func concurrentlyInRanges(numContainers, concurrency int, callback func(from, to
 	div := numContainers / concurrency
 	mod := numContainers % concurrency
 
-	wg := new(sync.WaitGroup)
-	wg.Add(concurrency - 1)
+	w := new(rangeWorkers)
+	w.wg.Add(concurrency - 1)
+	// The caller may recover a panic and reuse the bitmaps' buffers, so the
+	// inline range must not unwind while workers still use them.
+	defer w.wg.Wait()
 
 	for i := 0; i < concurrency; i++ {
 		var from, to int
@@ -1161,14 +1165,59 @@ func concurrentlyInRanges(numContainers, concurrency int, callback func(from, to
 
 		if i != concurrency-1 {
 			go func(f, t, idx int) {
+				defer w.done()
 				callback(f, t, idx)
-				wg.Done()
 			}(from, to, i)
 		} else {
 			callback(from, to, i)
 		}
 	}
-	wg.Wait()
+	w.wg.Wait()
+	if w.panic != nil {
+		panic(w.panic)
+	}
+}
+
+// rangeWorkers joins concurrentlyInRanges' workers and keeps the first panic
+// among them, which concurrentlyInRanges re-panics unless its inline range
+// panicked.
+type rangeWorkers struct {
+	wg    sync.WaitGroup
+	once  sync.Once
+	panic *workerPanic
+}
+
+func (w *rangeWorkers) done() {
+	if r := recover(); r != nil {
+		w.once.Do(func() {
+			w.panic = &workerPanic{value: r, stack: debug.Stack()}
+		})
+	}
+	w.wg.Done()
+}
+
+// workerPanic carries a worker's panic value with that worker's stack, which
+// re-panicking on another goroutine would lose.
+type workerPanic struct {
+	value any
+	stack []byte
+}
+
+// Error leaves the stack out, as callers may return the message to their users.
+func (p *workerPanic) Error() string {
+	return fmt.Sprint(p.value)
+}
+
+// Stack returns the stack of the worker that panicked. Callers reach it by
+// asserting the recovered value to interface{ Stack() []byte }.
+func (p *workerPanic) Stack() []byte {
+	return p.stack
+}
+
+// Unwrap returns the panic value if it is an error, else nil.
+func (p *workerPanic) Unwrap() error {
+	err, _ := p.value.(error)
+	return err
 }
 
 func (ra *Bitmap) ConvertToBitmapContainers() {
