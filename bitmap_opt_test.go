@@ -2,13 +2,16 @@ package sroar
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"math/rand"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
@@ -836,7 +839,7 @@ func TestOrAppendsNewContainers(t *testing.T) {
 					newA := func() *Bitmap {
 						buf := make([]byte, len(src)+spare)
 						copy(buf, src)
-						return FromBufferUnlimited(buf[:len(src)])
+						return FromBufferOwned(nil, buf[:len(src)], nil, nil)
 					}
 					b := fromKeys(bVal, tc.bKeys)
 					for _, k := range tc.emptyBKeys {
@@ -902,7 +905,7 @@ func TestOrAppendsNewContainers(t *testing.T) {
 			var a Bitmap
 			allocs := testing.AllocsPerRun(10, func() {
 				copy(pool, src)
-				InitFromBufferUnlimited(&a, pool[:len(src)])
+				FromBufferOwned(&a, pool[:len(src)], nil, nil)
 				a.Or(b)
 			})
 			require.Zero(t, allocs)
@@ -3288,6 +3291,72 @@ func TestCalcConcurrency(t *testing.T) {
 	t.Run("maxConcurrency equal to calculated returns calculated", func(t *testing.T) {
 		require.Equal(t, 4, calcConcurrency(96, 24, 4))
 	})
+}
+
+func TestConcurrentlyInRangesPanic(t *testing.T) {
+	const inline = 2 // ranges 0 and 1 run on workers
+	inlineErr := errors.New("inline")
+	worker0Err := errors.New("worker 0")
+	worker1Err := errors.New("worker 1")
+
+	tcs := []struct {
+		name       string
+		panics     map[int]any
+		want       []any // one of these was re-panicked
+		fromWorker bool
+	}{
+		{"inline panics", map[int]any{inline: inlineErr}, []any{inlineErr}, false},
+		{"worker panics", map[int]any{0: worker0Err}, []any{worker0Err}, true},
+		{"worker panics with a non-error", map[int]any{0: "worker 0"}, []any{"worker 0"}, true},
+		{"inline and worker panic", map[int]any{0: worker0Err, inline: inlineErr}, []any{inlineErr}, false},
+		// Red under -race only, if both workers write the kept panic.
+		{"two workers panic", map[int]any{0: worker0Err, 1: worker1Err}, []any{worker0Err, worker1Err}, true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			var workersDone atomic.Int32
+			type result struct {
+				recovered   any
+				workersDone int32
+			}
+			res := make(chan result, 1)
+			go func() {
+				defer func() { res <- result{recover(), workersDone.Load()} }()
+				concurrentlyInRanges(3, 3, func(_, _, i int) {
+					if i != inline {
+						defer workersDone.Add(1)
+						time.Sleep(20 * time.Millisecond)
+					}
+					if v := tc.panics[i]; v != nil {
+						panic(v)
+					}
+				})
+			}()
+
+			select {
+			case r := <-res:
+				require.EqualValues(t, 2, r.workersDone, "caller unwound before every worker returned")
+				if !tc.fromWorker {
+					require.True(t, slices.Contains(tc.want, r.recovered), "recovered %v, want one of %v", r.recovered, tc.want)
+					return
+				}
+				err, ok := r.recovered.(error)
+				require.True(t, ok, "recovered %v, want an error", r.recovered)
+				var wp *workerPanic
+				require.ErrorAs(t, err, &wp)
+				require.True(t, slices.Contains(tc.want, wp.value), "worker value %v, want one of %v", wp.value, tc.want)
+				if wantErr, ok := wp.value.(error); ok {
+					require.ErrorIs(t, err, wantErr)
+				}
+				require.Equal(t, fmt.Sprint(wp.value), err.Error())
+				stacked, ok := r.recovered.(interface{ Stack() []byte })
+				require.True(t, ok, "recovered %v, want a Stack method", r.recovered)
+				require.Contains(t, string(stacked.Stack()), "bitmap_opt_test.go:", "worker's frame missing from the stack")
+			case <-time.After(5 * time.Second):
+				t.Fatal("concurrentlyInRanges did not return")
+			}
+		})
+	}
 }
 
 func TestMaskedAnd(t *testing.T) {
